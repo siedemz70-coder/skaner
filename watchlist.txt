@@ -1,5 +1,11 @@
 # Symbole jak w XTB (xStation). Dopisz/usuń dowolne. Linie z # są pomijane.
 # USA
+# z Twojej listy obserwowanych w XTB
+CCJ.US
+MELI.US
+JD.US
+TSM.US
+INTC.US
 AAPL.US
 MSFT.US
 NVDA.US
