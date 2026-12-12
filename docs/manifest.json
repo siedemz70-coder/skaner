@@ -1,0 +1,1 @@
+{"name": "Skaner XTB", "short_name": "Skaner XTB", "start_url": "./index.html", "display": "standalone", "background_color": "#ffffff", "theme_color": "#0b5cad", "icons": [{"src": "ikona.png", "sizes": "512x512", "type": "image/png"}]}
