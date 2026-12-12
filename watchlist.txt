@@ -1,0 +1,84 @@
+# Symbole jak w XTB (xStation). Dopisz/usuń dowolne. Linie z # są pomijane.
+# USA
+AAPL.US
+MSFT.US
+NVDA.US
+AVGO.US
+GOOGL.US
+META.US
+AMZN.US
+TSLA.US
+AMD.US
+MU.US
+JPM.US
+LLY.US
+UNH.US
+COST.US
+DAL.US
+UAL.US
+XOM.US
+CAT.US
+# Polska
+CDR.PL
+PKO.PL
+PZU.PL
+KGH.PL
+PKN.PL
+DNP.PL
+ALE.PL
+LPP.PL
+PEO.PL
+XTB.PL
+# Niemcy
+SAP.DE
+SIE.DE
+RHM.DE
+ALV.DE
+# Spółki powiązane z krypto
+COIN.US
+MSTR.US
+# ETF-y (jak w xStation, np. iShares MSCI World, złoto fizyczne)
+EUNL.DE
+SPY.US
+GLD.US
+# Metale i surowce (nazwy jak w xStation)
+GOLD
+SILVER
+PLATINUM
+PALLADIUM
+COPPER
+OIL
+OIL.WTI
+NATGAS
+WHEAT
+COFFEE
+COCOA
+# Indeksy
+US500
+US100
+US30
+DE40
+UK100
+EU50
+JP225
+W20
+# Waluty
+EURUSD
+EURPLN
+USDPLN
+CHFPLN
+GBPUSD
+USDJPY
+# Kryptowaluty (nazwy jak w xStation)
+BITCOIN
+ETHEREUM
+SOLANA
+RIPPLE
+CARDANO
+DOGECOIN
+LITECOIN
+CHAINLINK
+POLKADOT
+AVALANCHE
+BINANCECOIN
+STELLAR
