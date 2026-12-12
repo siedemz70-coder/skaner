@@ -125,6 +125,24 @@ def download(tickers, years):
         time.sleep(0.3)
     return out
 
+# godzina zamknięcia dziennej świecy (UTC) – wcześniej dzisiejsza świeca jest niedokończona
+CLOSE_UTC = {"US": 21.25, "PL": 16.5, "UK": 16.75, "CRYPTO": 24.0, "FX": 22.0, "CMD": 22.0, "IDX": 22.0}
+
+def drop_partial(df, market, now=None):
+    """Usuwa dzisiejszą, jeszcze niezamkniętą świecę – wskaźniki liczymy tylko z pełnych sesji."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if df is None or not len(df):
+        return df
+    today = pd.Timestamp(now.date())
+    if df.index[-1] >= today and now.hour + now.minute / 60 < CLOSE_UTC.get(market, 16.75):
+        return df.iloc[:-1]
+    return df
+
+def scan_label(now=None):
+    h = (now or dt.datetime.now(dt.timezone.utc)).hour
+    return ("skan poranny (przed otwarciem w Europie)" if h < 9 else
+            "skan przed otwarciem w USA" if h < 15 else "skan po zamknięciu sesji")
+
 # ---------- wskaźniki ----------
 def rsi(c, n=14):
     d = c.diff()
@@ -890,6 +908,10 @@ def run(args):
             data.update(alt)
             if not alt:
                 print(f"  ! brak kursu {c}/{acct} – zwroty w {c} bez przeliczenia na {acct}")
+    tmarket = {y: m for y, m in mapping.values()}
+    for t in list(data):   # niedokończone dzisiejsze świece precz
+        m = tmarket.get(t) or ("FX" if t.endswith("=X") else "CRYPTO" if t.endswith("-USD") else "IDX")
+        data[t] = drop_partial(data[t], m)
     mac = macro_frame(data)
     if mac.empty:
         print("  (brak danych makro – model bez VIX/rentowności/dolara)")
@@ -1163,7 +1185,7 @@ ul{{margin:0;padding-left:16px}}small{{color:#666}}a{{color:#0969da}}.box{{backg
  table.main td.opt{{display:none}} table.main td.prob{{font-size:16px}}
  .cal{{display:block;overflow-x:auto}}
 }}</style></head><body>
-<h1>Skaner XTB – {dt.datetime.now():%Y-%m-%d %H:%M}</h1>
+<h1>Skaner XTB – {dt.datetime.now():%Y-%m-%d %H:%M}</h1><p><small>{scan_label()} · wskaźniki z zamkniętych sesji, newsy i nastroje bieżące</small></p>
 <nav>{nav} · <a href="archiwum.html">Archiwum</a></nav>
 {('<div class="box warnbox"><b>Uwaga – w czołówce są pozycje, które zachowują się bardzo podobnie</b> (kupując obie, w praktyce podwajasz to samo ryzyko): ' + e('; '.join(ctx['corr'])) + '</div>') if ctx['corr'] else ''}
 <div class="box top"><b>Najwyższa szansa zysku teraz</b> (wszystkie grupy):<ol>{top_html}</ol></div>
