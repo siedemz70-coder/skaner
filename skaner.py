@@ -26,6 +26,10 @@ try:  # konsola Windows (cp1250/cp852) nie zawsze obsługuje polskie znaki
 except Exception:
     pass
 HERE = os.path.dirname(os.path.abspath(__file__))
+# serwery (np. GitHub) chodzą w UTC – godziny w raporcie pokazujemy według czasu polskiego
+if hasattr(time, "tzset") and not os.environ.get("TZ"):
+    os.environ["TZ"] = "Europe/Warsaw"
+    time.tzset()
 
 # ---------- symbole XTB -> Yahoo ----------
 SUFFIX = {"US": "", "PL": ".WA", "DE": ".DE", "UK": ".L", "FR": ".PA", "NL": ".AS",
