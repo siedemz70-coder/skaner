@@ -2,8 +2,8 @@ name: Skaner XTB
 
 on:
   schedule:
-    - cron: "40 21 * * 1-5"   # wieczorem po zamknięciu giełd (22:40 czasu PL zimą, 23:40 latem)
-    - cron: "15 5 * * 1-5"    # rano przed otwarciem (6:15 zimą, 7:15 latem)
+    - cron: "37 21 * * 1-5"   # wieczorem po zamknięciu giełd (22:40 czasu PL zimą, 23:40 latem)
+    - cron: "12 5 * * 1-5"    # rano przed otwarciem (6:15 zimą, 7:15 latem)
   workflow_dispatch:           # przycisk „Run workflow” – uruchomienie na żądanie, także z telefonu
 
 permissions:
