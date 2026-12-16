@@ -1,0 +1,27 @@
+name: Test modelu Chronos
+on:
+  schedule:
+    - cron: "41 4 * * 6"   # raz w tygodniu, w sobotę rano
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - name: Biblioteki (torch w wersji CPU – mniejsza)
+        run: |
+          pip install -r requirements.txt
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install chronos-forecasting
+      - name: Test
+        run: python test_chronos.py
+      - name: Zapis wyniku
+        run: |
+          git config user.name "skaner-bot"; git config user.email "skaner-bot@users.noreply.github.com"
+          git add docs/test_chronos.json && git commit -m "Test Chronos $(date -u +%F)" || true
+          for i in 1 2 3; do git pull --rebase && git push && break; sleep 10; done

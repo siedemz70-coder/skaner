@@ -835,6 +835,50 @@ def add_cross_sectional(F, syms):
     for s in syms:
         F[s] = big.xs(s, level="sym")
 
+def live_check(log_path, closes, horizons, min_n=300):
+    """Sprawdza, jak trafiały prognozy skanera NA ŻYWO (te z raportów, po upływie horyzontu).
+    Zwraca (opis do raportu, funkcja korekty p). Korekta działa dopiero, gdy rozliczonych ocen jest >= min_n:
+    mapuje surową szansę na faktyczną częstość wzrostów (monotonicznie), z ostrożnym ściąganiem do prognozy."""
+    ident = lambda p: p
+    if not os.path.exists(log_path):
+        return "Kontrola na żywo: brak historii.", ident
+    try:
+        lg = pd.read_csv(log_path, sep=";", encoding="utf-8-sig").drop_duplicates(["data", "symbol"], keep="last")
+    except Exception:
+        return "Kontrola na żywo: nie udało się odczytać historii.", ident
+    pts = []
+    for _, r in lg.iterrows():
+        c = closes.get(r.symbol)
+        if c is None or pd.isna(r.p_wzrostu):
+            continue
+        i = c.index.searchsorted(pd.Timestamp(r.data))
+        j = i + horizons.get(r.symbol, 20)
+        if i >= len(c) or j >= len(c):
+            continue
+        pts.append((float(r.p_wzrostu), float(c.iloc[j] > c.iloc[i])))
+    n = len(pts)
+    oldest = str(lg.data.min()) if len(lg) else "?"
+    if n < 30:
+        return (f"Kontrola na żywo: prognozy z raportów rozliczają się po ok. miesiącu – na razie rozliczonych {n} "
+                f"(historia od {oldest}). Gdy będzie ich min. {min_n}, skaner sam poprawi swoje procenty."), ident
+    a = np.array(pts)
+    edges = [0, 0.45, 0.5, 0.55, 0.6, 1.01]
+    opis = []
+    rows = []
+    for lo_, hi_ in zip(edges[:-1], edges[1:]):
+        m = (a[:, 0] >= lo_) & (a[:, 0] < hi_)
+        k = int(m.sum())
+        if k:
+            rows.append((float(a[m, 0].mean()), float(a[m, 1].mean()), k))
+            opis.append(f"{lo_:.0%}–{min(hi_, 1):.0%}: obiecane śr. {a[m, 0].mean():.0%}, wyszło {a[m, 1].mean():.0%} (n={k})")
+    txt = f"Kontrola na żywo ({n} rozliczonych prognoz): " + "; ".join(opis) + "."
+    if n < min_n:
+        return txt + f" Korekta włączy się przy {min_n} rozliczonych.", ident
+    xs = [r[0] for r in rows]
+    ys = _pav([(r[1] * r[2] + r[0] * 50) / (r[2] + 50) for r in rows], [r[2] for r in rows])
+    return txt + " Procenty w tym raporcie są już poprawione o te wyniki.", \
+        (lambda p: float(np.clip(np.interp(p, xs, ys), 0.05, 0.95)))
+
 def auto_weights(log_path, closes, horizons, min_n=400):
     """Uczy się z historii skanera, ile naprawdę warte są newsy, fundamenty i tło. Zwraca wagi albo None."""
     if not os.path.exists(log_path):
@@ -1003,6 +1047,8 @@ def run(args):
     log_path = os.path.join(args.out, "historia_newsow.csv")
     W, WF, WB, WS = args.waga_newsow, args.waga_fundamentow, 0.4 * args.waga_newsow, args.waga_spolecznosci
     aw, n_matured = auto_weights(log_path, {s: meta[s]["df"].Close for s in meta}, {s: meta[s]["h"] for s in meta})
+    live_txt, live_fix = live_check(log_path, {s: meta[s]["df"].Close for s in meta}, {s: meta[s]["h"] for s in meta})
+    print(live_txt)
     if aw and not args.bez_auto_wag:
         W, WF, WB, WS = aw["news"], aw["fund"], aw["bg"], aw["soc"]
         wagi_info = (f"Wagi wyliczone z Twojej historii ({n_matured} rozliczonych ocen): newsy ±{W*100:.1f} pp, "
@@ -1011,6 +1057,7 @@ def run(args):
         wagi_info = (f"Wagi domyślne (newsy ±{W*100:.0f} pp, fundamenty ±{WF*100:.0f} pp, tło ±{WB*100:.0f} pp, "
                      f"nastroje inwestorów ±{WS*100:.0f} pp). "
                      f"Historia: {n_matured} rozliczonych ocen – od ok. 400 skaner sam wyliczy, ile newsy naprawdę ważą.")
+    wagi_info += " " + live_txt
     print(wagi_info)
 
     print("Pobieram i analizuję newsy…" + (f" (analiza AI: {LLM_MODEL})" if not args.no_news and llm_available()
@@ -1089,11 +1136,13 @@ def run(args):
             adj = (W + (WF if ftxt else 0) + (WS if soc_txt else 0)) * ns + WB * ms
         else:
             adj = W * ns + WF * fs + WS * soc + WB * ms
-        p = min(0.95, max(0.05, p_tech + adj))
+        p_przed = min(0.95, max(0.05, p_tech + adj))
+        p = live_fix(p_przed)
+        adj += p - p_przed
         lo, hi = min(0.99, max(0.0, lo + adj)), min(1.0, max(0.01, hi + adj))
         news_log.append(dict(data=today.date().isoformat(), symbol=s, kurs=last, newsy=round(ns, 3),
                              fundamenty=round(fs, 3), tlo=round(ms, 3), spolecznosc=round(soc, 3), metoda=how,
-                             p_techniczne=round(p_tech, 3), p_wzrostu=round(p, 3)))
+                             p_techniczne=round(p_tech, 3), p_wzrostu=round(p_przed, 3)))
         out.append(dict(grupa=g, symbol=s, nazwa=name, kurs=round(last, 6 if last < 1 else 2),
                         data=df.index[-1].strftime("%Y-%m-%d"), p_wzrostu=round(p, 3),
                         p_min=round(lo, 3), p_max=round(hi, 3), p_techniczne=round(p_tech, 3),
