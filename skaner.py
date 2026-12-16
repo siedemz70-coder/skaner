@@ -102,6 +102,33 @@ def xtb_to_yahoo(sym):
     return base.replace(".", "-") + SUFFIX.get(mkt, "." + mkt), mkt
 
 # ---------- dane ----------
+def _uzupelnij_zamkniecie(yf, t, df):
+    """Yahoo często podaje ostatnią zamkniętą sesję z pustym kursem zamknięcia (NaN) przez wiele godzin.
+    Wtedy bierzemy zamknięcie z danych godzinowych tej sesji, żeby nie liczyć na kursie sprzed 2 dni."""
+    try:
+        braki = df.index[df["Close"].isna()][-3:]
+        if not len(braki):
+            return df
+        h = yf.download(t, period="7d", interval="60m", auto_adjust=True, progress=False, threads=False)
+        if h is None or h.empty:
+            return df
+        if isinstance(h.columns, pd.MultiIndex):
+            h.columns = h.columns.get_level_values(0)
+        h = h.dropna(subset=["Close"])
+        dni = pd.to_datetime(h.index).tz_localize(None).normalize() if h.index.tz is None else \
+            pd.to_datetime(h.index.tz_convert(h.index.tz)).tz_localize(None).normalize()
+        df = df.copy()
+        for d in braki:
+            hd = h[dni == pd.Timestamp(d).normalize()]
+            if len(hd):
+                df.loc[d, "Close"] = float(hd["Close"].iloc[-1])
+                for c, f in (("Open", "first"), ("High", "max"), ("Low", "min")):
+                    if pd.isna(df.loc[d, c]):
+                        df.loc[d, c] = float(getattr(hd[c], f)())
+    except Exception as e:
+        print(f"  ! nie udało się uzupełnić zamknięcia {t}: {e}")
+    return df
+
 def _one(yf, t, years):
     for attempt in range(3):
         try:
@@ -112,7 +139,9 @@ def _one(yf, t, years):
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
             df = df.loc[:, ~df.columns.duplicated()]
-            df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+            df = df[["Open", "High", "Low", "Close", "Volume"]]
+            df = _uzupelnij_zamkniecie(yf, t, df)
+            df = df.dropna(subset=["Close"])
             df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
             return df[~df.index.duplicated(keep="last")]
         except Exception as e:
