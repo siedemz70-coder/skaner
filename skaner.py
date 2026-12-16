@@ -1192,6 +1192,7 @@ ul{{margin:0;padding-left:16px}}small{{color:#666}}a{{color:#0969da}}.box{{backg
 }}</style></head><body>
 <h1>Skaner XTB – {dt.datetime.now():%Y-%m-%d %H:%M}</h1><p><small>{scan_label()} · wskaźniki z zamkniętych sesji, newsy i nastroje bieżące</small></p>
 <nav>{nav} · <a href="archiwum.html">Archiwum</a> · {INNY_LINK}</nav>
+<div class="box" style="background:#eef6ff;border:2px solid #3b82f6;font-size:17px;text-align:center"><b>{INNY_LINK}</b></div>
 {('<div class="box warnbox"><b>Uwaga – w czołówce są pozycje, które zachowują się bardzo podobnie</b> (kupując obie, w praktyce podwajasz to samo ryzyko): ' + e('; '.join(ctx['corr'])) + '</div>') if ctx['corr'] else ''}
 <div class="box top"><b>Najwyższa szansa zysku teraz</b> (wszystkie grupy):<ol>{top_html}</ol></div>
 <details class="box"><summary><b>Jak czytać raport</b></summary>
