@@ -122,9 +122,9 @@ def _uzupelnij_zamkniecie(yf, t, df):
             hd = h[dni == pd.Timestamp(d).normalize()]
             if len(hd):
                 df.loc[d, "Close"] = float(hd["Close"].iloc[-1])
-                for c, f in (("Open", "first"), ("High", "max"), ("Low", "min")):
+                for c, v in (("Open", hd["Open"].iloc[0]), ("High", hd["High"].max()), ("Low", hd["Low"].min())):
                     if pd.isna(df.loc[d, c]):
-                        df.loc[d, c] = float(getattr(hd[c], f)())
+                        df.loc[d, c] = float(v)
     except Exception as e:
         print(f"  ! nie udało się uzupełnić zamknięcia {t}: {e}")
     return df
