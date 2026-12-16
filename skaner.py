@@ -32,6 +32,12 @@ if hasattr(time, "tzset") and not os.environ.get("TZ"):
     time.tzset()
 
 # ---------- symbole XTB -> Yahoo ----------
+
+ODSWIEZ_JS = ("<script>(function(){var v=document.querySelector('meta[name=wersja]');if(!v)return;"
+    "function sprawdz(){fetch(location.pathname+'?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.text()})"
+    ".then(function(t){var m=t.match(/name=.wersja. content=.(\\d+)/);if(m&&m[1]!==v.content)"
+    "location.replace(location.pathname+'?v='+m[1]);}).catch(function(){});}"
+    "sprawdz();document.addEventListener('visibilitychange',function(){if(!document.hidden)sprawdz();});})();</script>")
 INNY_LINK = "<a href='pelny/'>🌍 Pełny skan (~2300 spółek)</a>"
 SUFFIX = {"US": "", "PL": ".WA", "DE": ".DE", "UK": ".L", "FR": ".PA", "NL": ".AS",
           "ES": ".MC", "IT": ".MI", "CH": ".SW", "BE": ".BR", "PT": ".LS", "SE": ".ST",
@@ -873,9 +879,9 @@ def publish_extras(args, path, res):
     items = "".join(f"<li><a href='{os.path.basename(r)}'>{os.path.basename(r)[7:-5].replace('_', ' ')}</a></li>" for r in reps)
     with open(os.path.join(out, "archiwum.html"), "w", encoding="utf-8") as fh:
         fh.write("<!DOCTYPE html><html lang='pl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,"
-                 "initial-scale=1'><link rel='manifest' href='manifest.json'><title>Archiwum – Skaner XTB</title></head>"
+                 "initial-scale=1'><link rel='manifest' href='manifest.json'><meta name='wersja' content='" + str(int(time.time())) + "'><title>Archiwum – Skaner XTB</title></head>"
                  "<body style='font:16px system-ui;margin:16px'><h1>Archiwum raportów</h1><p><a href='index.html'>"
-                 f"← najnowszy</a> · {INNY_LINK}</p><ul>{items}</ul></body></html>")
+                 f"← najnowszy</a></p><p style='font-size:18px'><b>{INNY_LINK}</b></p><ul>{items}</ul>{ODSWIEZ_JS}</body></html>")
     if args.ntfy:
         best = res.sort_values("p_wzrostu", ascending=False).head(6)
         body = "\n".join(f"{r.symbol}: {r.p_wzrostu:.0%} ({r.p_min:.0%}-{r.p_max:.0%})" + (f" ⚠ {r.wyniki}" if r.wyniki else "")
@@ -1173,7 +1179,7 @@ Zaufanie do modelu: <b>{st['shrink']:.0%}</b> – przy 0% wyniki są równe pozi
     doc = f"""<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b5cad">
 <link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="ikona.png"><link rel="icon" href="ikona.png">
-<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Skaner XTB">
+<meta name="wersja" content="{int(time.time())}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Skaner XTB">
 <title>Skaner XTB {dt.datetime.now():%Y-%m-%d}</title>
 <style>body{{font:14px system-ui,-apple-system,Segoe UI,sans-serif;margin:24px;color:#1f2328}}table{{border-collapse:collapse;width:100%}}
 td,th{{border-bottom:1px solid #ddd;padding:6px;vertical-align:top;text-align:left}}th{{background:#f6f8fa;position:sticky;top:0}}
@@ -1192,7 +1198,7 @@ ul{{margin:0;padding-left:16px}}small{{color:#666}}a{{color:#0969da}}.box{{backg
 }}</style></head><body>
 <h1>Skaner XTB – {dt.datetime.now():%Y-%m-%d %H:%M}</h1><p><small>{scan_label()} · wskaźniki z zamkniętych sesji, newsy i nastroje bieżące</small></p>
 <nav>{nav} · <a href="archiwum.html">Archiwum</a> · {INNY_LINK}</nav>
-<div class="box" style="background:#eef6ff;border:2px solid #3b82f6;font-size:17px;text-align:center"><b>{INNY_LINK}</b></div>
+<div class="box" style="background:#eef6ff;border:2px solid #3b82f6;font-size:17px;text-align:center"><b>{INNY_LINK}</b></div>{ODSWIEZ_JS}
 {('<div class="box warnbox"><b>Uwaga – w czołówce są pozycje, które zachowują się bardzo podobnie</b> (kupując obie, w praktyce podwajasz to samo ryzyko): ' + e('; '.join(ctx['corr'])) + '</div>') if ctx['corr'] else ''}
 <div class="box top"><b>Najwyższa szansa zysku teraz</b> (wszystkie grupy):<ol>{top_html}</ol></div>
 <details class="box"><summary><b>Jak czytać raport</b></summary>
