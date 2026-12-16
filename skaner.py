@@ -32,6 +32,7 @@ if hasattr(time, "tzset") and not os.environ.get("TZ"):
     time.tzset()
 
 # ---------- symbole XTB -> Yahoo ----------
+INNY_LINK = "<a href='pelny/'>🌍 Pełny skan (~2300 spółek)</a>"
 SUFFIX = {"US": "", "PL": ".WA", "DE": ".DE", "UK": ".L", "FR": ".PA", "NL": ".AS",
           "ES": ".MC", "IT": ".MI", "CH": ".SW", "BE": ".BR", "PT": ".LS", "SE": ".ST",
           "DK": ".CO", "NO": ".OL", "FI": ".HE", "CZ": ".PR"}
@@ -874,7 +875,7 @@ def publish_extras(args, path, res):
         fh.write("<!DOCTYPE html><html lang='pl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,"
                  "initial-scale=1'><link rel='manifest' href='manifest.json'><title>Archiwum – Skaner XTB</title></head>"
                  "<body style='font:16px system-ui;margin:16px'><h1>Archiwum raportów</h1><p><a href='index.html'>"
-                 f"← najnowszy</a></p><ul>{items}</ul></body></html>")
+                 f"← najnowszy</a> · {INNY_LINK}</p><ul>{items}</ul></body></html>")
     if args.ntfy:
         best = res.sort_values("p_wzrostu", ascending=False).head(6)
         body = "\n".join(f"{r.symbol}: {r.p_wzrostu:.0%} ({r.p_min:.0%}-{r.p_max:.0%})" + (f" ⚠ {r.wyniki}" if r.wyniki else "")
@@ -1190,7 +1191,7 @@ ul{{margin:0;padding-left:16px}}small{{color:#666}}a{{color:#0969da}}.box{{backg
  .cal{{display:block;overflow-x:auto}}
 }}</style></head><body>
 <h1>Skaner XTB – {dt.datetime.now():%Y-%m-%d %H:%M}</h1><p><small>{scan_label()} · wskaźniki z zamkniętych sesji, newsy i nastroje bieżące</small></p>
-<nav>{nav} · <a href="archiwum.html">Archiwum</a></nav>
+<nav>{nav} · <a href="archiwum.html">Archiwum</a> · {INNY_LINK}</nav>
 {('<div class="box warnbox"><b>Uwaga – w czołówce są pozycje, które zachowują się bardzo podobnie</b> (kupując obie, w praktyce podwajasz to samo ryzyko): ' + e('; '.join(ctx['corr'])) + '</div>') if ctx['corr'] else ''}
 <div class="box top"><b>Najwyższa szansa zysku teraz</b> (wszystkie grupy):<ol>{top_html}</ol></div>
 <details class="box"><summary><b>Jak czytać raport</b></summary>
@@ -1233,4 +1234,7 @@ if __name__ == "__main__":
     ap.add_argument("--url-raportu", default=os.environ.get("URL_RAPORTU", ""), help="link otwierany po kliknięciu powiadomienia")
     ap.add_argument("--zachowaj", type=int, default=60, help="ile ostatnich raportów trzymać w archiwum")
     ap.add_argument("--no-open", action="store_true", help="nie otwieraj raportu w przeglądarce")
-    run(ap.parse_args())
+    _a = ap.parse_args()
+    if "pelny" in (_a.out or ""):
+        INNY_LINK = "<a href='../'>⚡ Szybki raport (ulubione)</a>"
+    run(_a)
