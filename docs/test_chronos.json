@@ -1,10 +1,10 @@
 {
- "data": "2026-12-16",
+ "data": "2026-12-19",
  "model": "chronos-bolt-small",
- "probek": 2720,
- "auc": 0.5041,
- "trafien_top20": 0.568,
- "bazowo": 0.5349,
- "srednia_p": 0.5456,
- "obiecane_top20": 0.7121
+ "probek": 2740,
+ "auc": 0.5257,
+ "trafien_top20": 0.5292,
+ "bazowo": 0.5164,
+ "srednia_p": 0.5405,
+ "obiecane_top20": 0.7078
 }
