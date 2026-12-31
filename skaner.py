@@ -76,6 +76,8 @@ GROUP_TITLES = [("akcje", "Akcje i ETF-y"), ("surowce", "Metale i surowce"), ("i
 def group_of(market):
     return GROUP.get(market, "akcje")
 
+H2 = 120   # drugi horyzont: ok. pół roku
+
 def horizon_for(group, H):
     """Krypto handluje 7 dni w tygodniu, reszta ~5 – przeliczamy sesje na wiersze danych."""
     return round(H * 7 / 5) if group == "krypto" else H
@@ -142,6 +144,9 @@ def _one(yf, t, years):
             df = df[["Open", "High", "Low", "Close", "Volume"]]
             df = _uzupelnij_zamkniecie(yf, t, df)
             df = df.dropna(subset=["Close"])
+            df["Open"] = df["Open"].fillna(df["Close"])     # Yahoo czasem gubi maksimum/minimum sesji (np. GPW)
+            df["High"] = df["High"].fillna(df[["Open", "Close"]].max(axis=1))
+            df["Low"] = df["Low"].fillna(df[["Open", "Close"]].min(axis=1))
             df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
             return df[~df.index.duplicated(keep="last")]
         except Exception as e:
@@ -340,8 +345,42 @@ def _neutral(base, n):
     return None, dict(auc=float("nan"), base=base, top=float("nan"), brier=float("nan"), brier0=float("nan"),
                       n=n, shrink=0.0, kind="–", calib=None, ret_all=float("nan"), ret_top=float("nan"), folds=0)
 
+def _kalibruj(p, y, r, base):
+    """10 przedziałów wyniku modelu -> rzeczywista częstość (wygładzona i monotoniczna)."""
+    edges = np.unique(np.quantile(p, np.linspace(0.1, 0.9, 9)))
+    q = np.searchsorted(edges, p)
+    rows = []
+    for i in range(len(edges) + 1):
+        m = q == i
+        n = int(m.sum())
+        if n == 0:
+            continue
+        hits = float(y[m].sum())
+        rows.append(dict(raw=float(p[m].mean()), n=n, obs=hits / n,
+                         freq=(hits + base * 30) / (n + 30), ret=float(np.nanmedian(r[m]))))
+    for w, v in zip(rows, _pav([w["freq"] for w in rows], [w["n"] for w in rows])):
+        w["cal"] = v
+    return rows
+
+def _zaufanie(d, e, dates, H):
+    """Ile z odchyleń modelu od średniej naprawdę się sprawdzało (0..1).
+    d = prognoza - średnia, e = wynik - średnia; oba wyłącznie z danych niewidzianych. Notowania z tych samych tygodni
+    są od siebie zależne, więc niepewność liczymy na blokach długości 2 horyzontów, a nie na pojedynczych wierszach."""
+    dd = float((d * d).sum())
+    if dd <= 1e-12:
+        return 0.0, 0.0
+    beta = float((d * e).sum() / dd)
+    _, kod = np.unique(dates, return_inverse=True)
+    blok = kod // max(1, 2 * H)
+    g = np.bincount(blok, weights=d * (e - beta * d))
+    k = int((np.bincount(blok) > 0).sum())
+    if k < 5:
+        return 0.0, 0.0
+    t = beta / (math.sqrt(float((g * g).sum()) * k / (k - 1)) / dd + 1e-12)
+    return (float(np.clip(beta, 0, 1) * (1 - 1 / t ** 2)) if t > 1 else 0.0), float(t)
+
 def train_group(frames, feats, H, label):
-    """Test kroczący (walk-forward) na kilku okresach, wybór modelu, kalibracja prawdopodobieństw.
+    """Test kroczący: model, kalibracja i zaufanie oceniane tylko na okresach późniejszych niż te, z których powstały.
     Zwraca (model, statystyki z tabelą kalibracji)."""
     data = pd.concat(frames).dropna(subset=feats + ["y"]).sort_index()
     dates = data.index.unique().sort_values()
@@ -349,63 +388,68 @@ def train_group(frames, feats, H, label):
         print(f"[{label}] za mało historii do rzetelnej nauki – wyniki będą neutralne.")
         return _neutral(float(data.y.mean()) if len(data) else 0.5, len(data))
     embargo = pd.Timedelta(days=int(H * 1.6) + 2)  # odstęp, żeby etykiety treningu nie zachodziły na test
-    bounds = [dates[int(len(dates) * q)] for q in (0.6, 0.7, 0.8, 0.9)] + [dates[-1] + pd.Timedelta(days=1)]
+    K = 8
+    bounds = [dates[int(len(dates) * q)] for q in np.linspace(0.3, 1, K + 1)[:-1]] + [dates[-1] + pd.Timedelta(days=1)]
     try:
         import sklearn  # noqa: F401
-        kinds = ["logit", "gbm", "ensemble"]
+        kinds = ["logit", "gbm"]
     except ImportError:
         kinds = ["logit"]
     preds = {k: [] for k in kinds}
-    ys, rs = [], []
-    for i in range(4):
+    testy = []
+    for i in range(K):
         tr = data[data.index < bounds[i] - embargo]
         te = data[(data.index >= bounds[i]) & (data.index < bounds[i + 1])]
-        if len(tr) < 1000 or len(te) < 100:
+        if len(tr) < 1000 or len(te) < 50:
             continue
-        ys.append(te.y.values); rs.append(te.r.values)
+        testy.append((bounds[i], te.index.values, te.y.values, te.r.values, float(tr.y.mean())))
         for k in list(preds):
             try:
                 preds[k].append(_make(k, tr[feats].values, tr.y.values).predict(te[feats].values))
-            except Exception as e:
-                print(f"  ! model {k}: {type(e).__name__}")
+            except Exception as ex:
+                print(f"  ! model {k}: {type(ex).__name__}")
                 preds.pop(k)
-    if not ys or not preds:
+    if len(testy) < 4 or not preds:
         return _neutral(float(data.y.mean()), len(data))
-    y_oos, r_oos = np.concatenate(ys), np.concatenate(rs)
-    best = None
-    for k, ps in preds.items():
-        p = np.concatenate(ps)
-        a_k = auc(y_oos, p)
-        if best is None or a_k > best[1] + 0.002:   # prostszy model wygrywa przy remisie
-            best = (k, a_k, p)
-    kind, a, p_oos = best
-    base = float(y_oos.mean())
-    # kalibracja: 10 przedziałów wyniku modelu -> rzeczywista częstość (wygładzona i monotoniczna)
-    edges = np.unique(np.quantile(p_oos, np.linspace(0.1, 0.9, 9)))
-    q = np.searchsorted(edges, p_oos)
-    rows = []
-    for i in range(len(edges) + 1):
-        m = q == i
-        n = int(m.sum())
-        if n == 0:
+    if "gbm" in preds and "logit" in preds:
+        preds["ensemble"] = [(x + z) / 2 for x, z in zip(preds["logit"], preds["gbm"])]
+    # AUC liczone osobno w każdym okresie (łączenie okresów zawyża wynik), potem średnia
+    srednie = {k: float(np.nanmean([auc(t[2], p) for t, p in zip(testy, ps)])) for k, ps in preds.items()}
+    kind = "logit" if "logit" in srednie else next(iter(srednie))
+    for k in srednie:
+        if srednie[k] > srednie[kind] + 0.005:      # prostszy model wygrywa przy remisie
+            kind = k
+    ps = preds[kind]
+    D, E, T, B, Y, TOP, R = [], [], [], [], [], [], []
+    for i in range(2, len(testy)):                   # kalibracja tylko z wcześniejszych, już rozliczonych okresów
+        start, d_i, y_i, r_i, b_i = testy[i]
+        ok = [t[1] < np.datetime64(start - embargo) for t in testy[:i]]
+        pp = np.concatenate([p[m] for p, m in zip(ps[:i], ok)])
+        yy = np.concatenate([t[2][m] for t, m in zip(testy[:i], ok)])
+        rr = np.concatenate([t[3][m] for t, m in zip(testy[:i], ok)])
+        if len(pp) < 200:
             continue
-        hits = float(y_oos[m].sum())
-        rows.append(dict(raw=float(p_oos[m].mean()), n=n, obs=hits / n,
-                         freq=(hits + base * 30) / (n + 30), ret=float(np.nanmedian(r_oos[m]))))
-    mono = _pav([r["freq"] for r in rows], [r["n"] for r in rows])
-    for r, v in zip(rows, mono):
-        r["cal"] = v
-    shrink = float(np.clip((a - 0.5) / 0.04, 0, 1)) if not math.isnan(a) else 0.0
-    cal_oos = np.interp(p_oos, [r["raw"] for r in rows], [r["cal"] for r in rows])
-    hi = p_oos >= np.quantile(p_oos, 0.8)
-    stats = dict(auc=a, base=base, top=float(y_oos[hi].mean()), n=len(data), kind=kind, shrink=shrink,
-                 brier=float(np.mean((base + (cal_oos - base) * shrink - y_oos) ** 2)),
-                 brier0=float(np.mean((base - y_oos) ** 2)), calib=rows, folds=len(ys),
-                 ret_all=float(np.nanmean(r_oos)), ret_top=float(np.nanmean(r_oos[hi])),
-                 ret_med=float(np.nanmedian(r_oos)))
-    print(f"[{label}] model: {kind}; test kroczący ({len(ys)} okresy): AUC={a:.3f} (0,5 = losowo); "
-          f"najlepsze 20% sygnałów: zysk po kosztach w {stats['top']:.1%} przypadków vs bazowo {base:.1%}, "
-          f"średnio {stats['ret_top']:+.1%} vs {stats['ret_all']:+.1%}; zaufanie {shrink:.0%}")
+        kal = _kalibruj(pp, yy, rr, b_i)
+        c = np.interp(ps[i], [w["raw"] for w in kal], [w["cal"] for w in kal])
+        sr = float((np.array([w["cal"] for w in kal]) * [w["n"] for w in kal]).sum() / sum(w["n"] for w in kal))
+        D.append(c - sr); E.append(y_i - b_i); T.append(d_i); B.append(np.full(len(y_i), b_i)); Y.append(y_i)
+        TOP.append(ps[i] >= np.quantile(ps[i], 0.8)); R.append(r_i)
+    base = float(data.y.mean())
+    p_all, y_all, r_all = np.concatenate(ps), np.concatenate([t[2] for t in testy]), np.concatenate([t[3] for t in testy])
+    rows = _kalibruj(p_all, y_all, r_all, base)
+    if not D:
+        return _neutral(base, len(data))
+    D, E, T, B, Y, TOP, R = map(np.concatenate, (D, E, T, B, Y, TOP, R))
+    shrink, t_stat = _zaufanie(D, E, T, H)
+    srodek = float(sum(w["cal"] * w["n"] for w in rows) / sum(w["n"] for w in rows))
+    stats = dict(auc=srednie[kind], base=base, top=float(Y[TOP].mean()), n=len(data), kind=kind, shrink=shrink, t=t_stat,
+                 brier=float(np.mean((B + D * shrink - Y) ** 2)), brier0=float(np.mean((B - Y) ** 2)), srodek=srodek,
+                 calib=rows, folds=len(testy), ret_all=float(np.nanmean(R)), ret_top=float(np.nanmean(R[TOP])),
+                 ret_med=float(np.nanmedian(r_all)), base_test=float(Y.mean()),
+                 bloki=max(5, len(np.unique(data.index)) // max(1, H)))
+    print(f"[{label}] model: {kind}; test kroczący ({len(testy)} okresów): AUC={stats['auc']:.3f} (0,5 = losowo); "
+          f"najlepsze 20% sygnałów: zysk po kosztach w {stats['top']:.1%} przypadków vs średnio {stats['base_test']:.1%}, "
+          f"średnio {stats['ret_top']:+.1%} vs {stats['ret_all']:+.1%}; zaufanie {shrink:.0%} (t={t_stat:.1f})")
     return _make(kind, data[feats].values, data.y.values), stats
 
 def predict_one(model, st, x):
@@ -417,9 +461,8 @@ def predict_one(model, st, x):
     rows = st["calib"]
     xs = [r["raw"] for r in rows]
     p_cal = float(np.interp(p_raw, xs, [r["cal"] for r in rows]))
-    p = base + (p_cal - base) * st["shrink"]
-    n_bin = rows[int(np.argmin([abs(r["raw"] - p_raw) for r in rows]))]["n"]
-    lo, hi = _wilson(p, n_bin)
+    p = float(np.clip(base + (p_cal - st["srodek"]) * st["shrink"], 0.02, 0.98))
+    lo, hi = _wilson(p, st["bloki"])     # niezależnych okresów jest tyle, ile horyzontów w historii, a nie tyle, ile wierszy
     er = float(np.interp(p_raw, xs, [r["ret"] for r in rows]))
     er = st["ret_med"] + (er - st["ret_med"]) * st["shrink"]
     return p_raw, p, lo, hi, er
@@ -835,6 +878,8 @@ def add_cross_sectional(F, syms):
     for s in syms:
         F[s] = big.xs(s, level="sym")
 
+MIN_DNI = 120   # oceny z tego samego dnia są od siebie zależne, dlatego liczą się dni, a nie wiersze
+
 def live_check(log_path, closes, horizons, min_n=300):
     """Sprawdza, jak trafiały prognozy skanera NA ŻYWO (te z raportów, po upływie horyzontu).
     Zwraca (opis do raportu, funkcja korekty p). Korekta działa dopiero, gdy rozliczonych ocen jest >= min_n:
@@ -846,7 +891,7 @@ def live_check(log_path, closes, horizons, min_n=300):
         lg = pd.read_csv(log_path, sep=";", encoding="utf-8-sig").drop_duplicates(["data", "symbol"], keep="last")
     except Exception:
         return "Kontrola na żywo: nie udało się odczytać historii.", ident
-    pts = []
+    pts, dni_l = [], []
     for _, r in lg.iterrows():
         c = closes.get(r.symbol)
         if c is None or pd.isna(r.p_wzrostu):
@@ -855,12 +900,13 @@ def live_check(log_path, closes, horizons, min_n=300):
         j = i + horizons.get(r.symbol, 20)
         if i >= len(c) or j >= len(c):
             continue
-        pts.append((float(r.p_wzrostu), float(c.iloc[j] > c.iloc[i])))
+        pts.append((float(r.p_wzrostu), float(c.iloc[j] > c.iloc[i]))); dni_l.append(r.data)
     n = len(pts)
+    dni = len(set(dni_l))
     oldest = str(lg.data.min()) if len(lg) else "?"
     if n < 30:
         return (f"Kontrola na żywo: prognozy z raportów rozliczają się po ok. miesiącu – na razie rozliczonych {n} "
-                f"(historia od {oldest}). Gdy będzie ich min. {min_n}, skaner sam poprawi swoje procenty."), ident
+                f"(historia od {oldest}). Po {MIN_DNI} różnych dniach prognoz skaner sam poprawi swoje procenty."), ident
     a = np.array(pts)
     edges = [0, 0.45, 0.5, 0.55, 0.6, 1.01]
     opis = []
@@ -872,8 +918,8 @@ def live_check(log_path, closes, horizons, min_n=300):
             rows.append((float(a[m, 0].mean()), float(a[m, 1].mean()), k))
             opis.append(f"{lo_:.0%}–{min(hi_, 1):.0%}: obiecane śr. {a[m, 0].mean():.0%}, wyszło {a[m, 1].mean():.0%} (n={k})")
     txt = f"Kontrola na żywo ({n} rozliczonych prognoz): " + "; ".join(opis) + "."
-    if n < min_n:
-        return txt + f" Korekta włączy się przy {min_n} rozliczonych.", ident
+    if n < min_n or dni < MIN_DNI:
+        return txt + f" Korekta włączy się po {MIN_DNI} różnych dniach prognoz (jest {dni}).", ident
     xs = [r[0] for r in rows]
     ys = _pav([(r[1] * r[2] + r[0] * 50) / (r[2] + 50) for r in rows], [r[2] for r in rows])
     return txt + " Procenty w tym raporcie są już poprawione o te wyniki.", \
@@ -888,7 +934,7 @@ def auto_weights(log_path, closes, horizons, min_n=400):
         lg = lg.drop_duplicates(["data", "symbol"], keep="last")
     except Exception:
         return None, 0
-    rows = []
+    rows, dni = [], set()
     for _, r in lg.iterrows():
         c = closes.get(r.symbol)
         if c is None:
@@ -898,10 +944,10 @@ def auto_weights(log_path, closes, horizons, min_n=400):
         if i >= len(c) or j >= len(c):
             continue
         pt = min(max(float(r.p_techniczne), 0.01), 0.99)
-        soc = r.get("spolecznosc", 0)
+        soc = r.get("spolecznosc", 0); dni.add(r.data)
         rows.append([math.log(pt / (1 - pt)), r.newsy, r.get("fundamenty", 0) or 0, r.tlo,
                      0.0 if pd.isna(soc) else soc, float(c.iloc[j] > c.iloc[i])])
-    if len(rows) < min_n:
+    if len(rows) < min_n or len(dni) < MIN_DNI:
         return None, len(rows)
     a = np.array(rows, dtype=float)
     m = Logit().fit(a[:, :5], a[:, 5], l2=1.0, iters=800)
@@ -1041,6 +1087,20 @@ def run(args):
         frames = [F[s] for s in F if meta[s]["g"] == g]
         if frames:
             models[g] = train_group(frames, feats, horizon_for(g, H), g.upper())
+    # drugi horyzont (ok. pół roku) – tylko akcje/ETF-y i indeksy
+    modele2 = {}
+    for g in ("akcje", "indeksy") if len(F) <= 400 else ():   # przy pełnym skanie zabrakłoby pamięci
+        fr2 = []
+        for s in F:
+            mt = meta[s]
+            if mt["g"] != g:
+                continue
+            koszt2 = cost_pct(g, mt["cur"] is not None and mt["cur"] != acct and g == "akcje", H2) * args.koszty / 100
+            r2 = (mt["conv"].shift(-H2) / mt["conv"] - 1).clip(-0.9, 3) - koszt2
+            f2 = F[s].copy(); f2["r"] = r2; f2["y"] = np.where(r2.isna(), np.nan, (r2 > 0).astype(float))
+            fr2.append(f2)
+        if fr2:
+            modele2[g] = train_group(fr2, feats, H2, g.upper() + " PÓŁ ROKU")
 
     # wagi newsów/fundamentów: z historii skanera (jeśli wystarczy danych), inaczej ostrożne domyślne
     os.makedirs(args.out, exist_ok=True)
@@ -1056,7 +1116,7 @@ def run(args):
     else:
         wagi_info = (f"Wagi domyślne (newsy ±{W*100:.0f} pp, fundamenty ±{WF*100:.0f} pp, tło ±{WB*100:.0f} pp, "
                      f"nastroje inwestorów ±{WS*100:.0f} pp). "
-                     f"Historia: {n_matured} rozliczonych ocen – od ok. 400 skaner sam wyliczy, ile newsy naprawdę ważą.")
+                     f"Historia: {n_matured} rozliczonych ocen – po {MIN_DNI} różnych dniach skaner sam wyliczy, ile newsy naprawdę ważą.")
     wagi_info += " " + live_txt
     print(wagi_info)
 
@@ -1092,6 +1152,7 @@ def run(args):
             print(f"  ! {s}: brak wskaźników ({', '.join(miss)}) – pomijam")
             continue
         p_raw, p_tech, lo, hi, er = predict_one(model, st, row[feats].values.astype(float))
+        p_pol = predict_one(*modele2[g], row[feats].values.astype(float))[1] if g in modele2 else float("nan")
         y, mkt = mapping[s]
         if s.upper() in OTHER:
             q = OTHER[s.upper()][2]; name = q
@@ -1102,7 +1163,7 @@ def run(args):
         else:
             name = y if args.no_names else company_name(y)
             lang = "pl" if mkt == "PL" else "en"
-            q = f'"{name}"' if name != y else y.split(".")[0] + (" akcje" if lang == "pl" else " stock")
+            q = (f'"{name}" {y} stock' if mkt == "US" else f'"{name}"') if name != y else y.split(".")[0] + (" akcje" if lang == "pl" else " stock")
         fund = fundamentals(y) if g == "akcje" and not args.no_fund else {}
         fs, ftxt = fund_score(fund), fund_text(fund)
         # ostrzeżenia
@@ -1143,7 +1204,7 @@ def run(args):
         news_log.append(dict(data=today.date().isoformat(), symbol=s, kurs=last, newsy=round(ns, 3),
                              fundamenty=round(fs, 3), tlo=round(ms, 3), spolecznosc=round(soc, 3), metoda=how,
                              p_techniczne=round(p_tech, 3), p_wzrostu=round(p_przed, 3)))
-        out.append(dict(grupa=g, symbol=s, nazwa=name, kurs=round(last, 6 if last < 1 else 2),
+        out.append(dict(p_pol_roku=round(p_pol, 3), grupa=g, symbol=s, nazwa=name, kurs=round(last, 6 if last < 1 else 2),
                         data=df.index[-1].strftime("%Y-%m-%d"), p_wzrostu=round(p, 3),
                         p_min=round(lo, 3), p_max=round(hi, 3), p_techniczne=round(p_tech, 3),
                         newsy=round(ns, 2), rsi=round((row.rsi + 0.5) * 100, 1), mom_3m=round(row.mom_60 * 100, 1),
@@ -1211,6 +1272,7 @@ def write_html(path, res, models, H, ctx):
                     + td("", f"<b>{e(r.symbol)}</b><br><small>{e(str(r.nazwa))} · {r.data}</small>", "name")
                     + td("Szansa zysku", f"<span style='color:{color(r.p_wzrostu)};font-weight:700;font-size:17px'>"
                          f"{r.p_wzrostu:.0%}</span><br><small>{r.p_min:.0%}–{r.p_max:.0%}</small>", "prob")
+                    + td("Szansa zysku za pół roku", "–" if pd.isna(r.p_pol_roku) else f"<b>{r.p_pol_roku:.0%}</b>")
                     + td("Sama technika", f"{r.p_techniczne:.0%}", "opt") + td("Newsy", f"{r.newsy:+.2f}")
                     + td("RSI", r.rsi, "opt") + td("3 mies.", f"{r.mom_3m:+.1f}%")
                     + td("Nad SMA200", "tak" if r.nad_sma200 else "nie", "opt") + td("Od szczytu 52t", f"{r.od_szczytu:.1f}%", "opt")
@@ -1233,11 +1295,11 @@ def write_html(path, res, models, H, ctx):
         sections.append(f"""<h2 id="{g}">{title}</h2>
 <details class="box"><summary><b>Jak bardzo ufać liczbom</b> (AUC {fmt(st['auc'], '.3f')}, zaufanie {st['shrink']:.0%})</summary> – test kroczący na {st.get('folds', 0)} okresach, których model nie widział:
 AUC = {fmt(st['auc'], '.3f')} (0,5 = rzut monetą). Najlepsze 20% sygnałów dało zysk po kosztach w {fmt(st['top'], '.0%')} przypadków
-w ciągu {h} {unit}, przy bazowych {fmt(st['base'], '.0%')}; średnio {fmt(st['ret_top'], '+.1%')} vs {fmt(st['ret_all'], '+.1%')} dla wszystkich.
+w ciągu {h} {unit}, przy średniej {fmt(st.get('base_test', st['base']), '.0%')} dla wszystkich; średnio {fmt(st['ret_top'], '+.1%')} vs {fmt(st['ret_all'], '+.1%')} dla wszystkich.
 Brier: model {fmt(st['brier'], '.4f')} vs stała {fmt(st['brier0'], '.4f')} (niżej = lepiej). Wybrany model: {st['kind']}.
-Zaufanie do modelu: <b>{st['shrink']:.0%}</b> – przy 0% wyniki są równe poziomowi bazowemu.
+Zaufanie do modelu: <b>{st['shrink']:.0%}</b> – tyle z różnic między instrumentami potwierdziło się na późniejszych danych. Przy 0% model nie umie odróżnić lepszych od gorszych i wszystkie dostają tę samą, średnią szansę.
 {('<br>Kalibracja (prawdopodobieństwa poprawiane tak, by zgadzały się z historią):' + ctab) if ctab else ''}</details>
-<table class="main"><tr class="hdr"><th>Instrument</th><th>P(zysk po kosztach za {h} {unit}, w {ctx['acct']})<br><small>90% przedział</small></th><th>sama AT</th><th>Newsy</th><th>RSI</th>
+<table class="main"><tr class="hdr"><th>Instrument</th><th>P(zysk po kosztach za {h} {unit}, w {ctx['acct']})<br><small>90% przedział</small></th><th>Za pół roku</th><th>sama AT</th><th>Newsy</th><th>RSI</th>
 <th>3 mies.</th><th>Nad SMA200</th><th>Od szczytu 52t</th><th>Zmienność dzienna</th><th>Oczek. zwrot (mediana)</th>
 <th>Kurs / stop / cel</th><th>Wyniki, analiza newsów, fundamenty</th></tr>
 {trs}</table>""")
@@ -1253,6 +1315,9 @@ Zaufanie do modelu: <b>{st['shrink']:.0%}</b> – przy 0% wyniki są równe pozi
         f"<li><a href='#{r.grupa}'><b>{e(r.symbol)}</b></a> – <b style='color:{color(r.p_wzrostu)}'>{r.p_wzrostu:.0%}</b> "
         f"<small>({r.p_min:.0%}–{r.p_max:.0%}{', ⚠ ' + e(r.wyniki) if r.wyniki else ''})</small>"
         f"{('<br><small>' + e(r.analiza_newsow) + '</small>') if r.analiza_newsow else ''}</li>" for _, r in best.iterrows())
+    ak = res[res.grupa == "akcje"].p_wzrostu
+    brak_okazji = ("<p><b>Dziś skaner nie widzi wyraźnej okazji wśród akcji.</b> Różnice między spółkami są mniejsze niż margines "
+                   "błędu, więc kolejność na liście niewiele znaczy.</p>") if len(ak) > 5 and ak.quantile(0.95) - ak.median() < 0.02 else ""
     nav = " · ".join(f"<a href='#{g}'>{t}</a>" for g, t in GROUP_TITLES if (res.grupa == g).any())
     doc = f"""<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b5cad">
@@ -1278,11 +1343,11 @@ ul{{margin:0;padding-left:16px}}small{{color:#666}}a{{color:#0969da}}.box{{backg
 <nav>{nav} · <a href="archiwum.html">Archiwum</a> · {INNY_LINK}</nav>
 <div class="box" style="background:#eef6ff;border:2px solid #3b82f6;font-size:17px;text-align:center"><b>{INNY_LINK}</b></div>{ODSWIEZ_JS}
 {('<div class="box warnbox"><b>Uwaga – w czołówce są pozycje, które zachowują się bardzo podobnie</b> (kupując obie, w praktyce podwajasz to samo ryzyko): ' + e('; '.join(ctx['corr'])) + '</div>') if ctx['corr'] else ''}
-<div class="box top"><b>Najwyższa szansa zysku teraz</b> (wszystkie grupy):<ol>{top_html}</ol></div>
+<div class="box top"><b>Najwyższa szansa zysku teraz</b> (wszystkie grupy):{brak_okazji}<ol>{top_html}</ol></div>
 <details class="box"><summary><b>Jak czytać raport</b></summary>
 <p><b>Szansa zysku</b> = skalibrowana szansa, że na końcu horyzontu będziesz na plusie w {ctx['acct']} <b>po kosztach XTB</b>
 (spread, przewalutowanie 0,5% w każdą stronę dla akcji w obcej walucie, punkty swapowe CFD). Pod spodem 90% przedział niepewności
-– im węższy, tym więcej podobnych przypadków w historii.<br>{e(ctx['wagi'])}<br>
+– im węższy, tym więcej podobnych przypadków w historii.<br><b>Szansa za pół roku</b> liczona jest tak samo, ale dla ok. 120 sesji. Jest wyższa głównie dlatego, że akcje w długim terminie częściej rosły, a na liście są spółki, które dotąd dobrze sobie radziły.<br>{e(ctx['wagi'])}<br>
 Zielone ≥ 58%, żółte 50–58%, czerwone &lt; 50%. <b>Oczek. zwrot</b> = typowa (mediana) zmiana ceny w horyzoncie
 dla podobnych sygnałów w teście. <b>Stop</b> = 2×ATR poniżej kursu, <b>cel</b> = 3×ATR powyżej. ⚠ = publikacja wyników
 w horyzoncie (kurs może mocno skoczyć w obie strony). <b>Newsy</b>: od −1 (bardzo złe) do +1 (bardzo dobre).</p></details>
@@ -1299,20 +1364,20 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Skaner XTB: akcje, ETF-y, surowce, indeksy, waluty, krypto – szansa zysku po kosztach")
     ap.add_argument("--watchlist", default=os.path.join(HERE, "watchlist.txt"))
     ap.add_argument("--horizon", type=int, default=20, help="horyzont w sesjach giełdowych (20 ≈ miesiąc)")
-    ap.add_argument("--years", type=int, default=8, help="ile lat historii do nauki")
+    ap.add_argument("--years", type=int, default=15, help="ile lat historii do nauki")
     ap.add_argument("--out", default=os.path.join(HERE, "raporty"))
     ap.add_argument("--no-news", action="store_true", help="bez newsów (szybciej)")
     ap.add_argument("--no-names", action="store_true", help="nie pobieraj nazw spółek")
-    ap.add_argument("--waga-newsow", type=float, default=0.05,
-                    help="ile newsy mogą przesunąć wynik: 0.05 = ±5 pp (+2 pp tło); 0.10 = ±10 pp (+4 pp)")
-    ap.add_argument("--waga-fundamentow", type=float, default=0.03,
-                    help="ile dane fundamentalne i analitycy mogą przesunąć wynik akcji: 0.03 = ±3 pp")
+    ap.add_argument("--waga-newsow", type=float, default=0.01,
+                    help="ile newsy mogą przesunąć wynik: 0.01 = ±1 pp; mało, bo skuteczność newsów nie jest jeszcze sprawdzona")
+    ap.add_argument("--waga-fundamentow", type=float, default=0.01,
+                    help="ile dane fundamentalne i analitycy mogą przesunąć wynik akcji: 0.01 = ±1 pp")
     ap.add_argument("--no-fund", action="store_true", help="bez danych fundamentalnych (szybciej)")
     ap.add_argument("--waluta-konta", default="PLN", help="waluta Twojego konta w XTB: PLN, EUR, USD… (zwroty liczone w niej)")
     ap.add_argument("--koszty", type=float, default=1.0, help="mnożnik kosztów XTB (1 = typowe, 0 = bez kosztów)")
     ap.add_argument("--bez-auto-wag", action="store_true", help="nie wyliczaj wag newsów z historii, użyj ręcznych")
-    ap.add_argument("--waga-spolecznosci", type=float, default=0.02,
-                    help="ile nastroje inwestorów (StockTwits, Reddit, pozycjonowanie krypto) mogą przesunąć wynik: 0.02 = ±2 pp")
+    ap.add_argument("--waga-spolecznosci", type=float, default=0.0,
+                    help="ile nastroje inwestorów (StockTwits, Reddit, pozycjonowanie krypto) mogą przesunąć wynik: 0 = tylko informacja w raporcie")
     ap.add_argument("--no-social", action="store_true", help="bez sygnałów nieoficjalnych (szybciej)")
     ap.add_argument("--ntfy", default=os.environ.get("NTFY_TOPIC", ""),
                     help="nazwa kanału w aplikacji ntfy – wtedy najlepsze okazje przychodzą jako powiadomienie na telefon")

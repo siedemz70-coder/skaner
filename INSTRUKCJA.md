@@ -30,8 +30,8 @@ Co bierze pod uwagę:
   - nastroje inwestorów indywidualnych: StockTwits (spółki z USA) i Reddit;
   - krypto: funding rate i stosunek pozycji long/short na Binance (przegrzane longi to często sygnał ostrzegawczy);
   - CNN Fear & Greed dla akcji z USA.
-  Trafiają do oceny AI, a bez AI do wyniku z małą wagą (domyślnie ±2 pp, opcja `--waga-spolecznosci`).
-- **Samouczenie wagi newsów:** po zebraniu ok. 400 rozliczonych ocen (przy codziennym używaniu ok. 1–2 mies.)
+  Trafiają do oceny AI, a bez AI do wyniku z wagą 0 (tylko informacja; opcja `--waga-spolecznosci`).
+- **Samouczenie wagi newsów:** po 120 różnych dniach rozliczonych prognoz (ok. pół roku)
   skaner sam wylicza, ile naprawdę warte są newsy, fundamenty i tło, i używa tych wag zamiast domyślnych.
 - **Wynik:** szansa zysku, przedział niepewności, oczekiwany zwrot po kosztach, stop-loss i cel cenowy.
 
@@ -46,7 +46,7 @@ XTB wyłączyło swoje API 14.03.2025, więc notowania pochodzą z Yahoo Finance
    (PLN, EUR, USD…). Zapisz.
 4. Kliknij dwukrotnie **URUCHOM.bat**. Za pierwszym razem sam doinstaluje biblioteki (1–2 min).
 
-Pierwsze uruchomienie trwa ok. 10–15 minut (8 lat historii dla każdego instrumentu plus newsy).
+Pierwsze uruchomienie trwa ok. 10–15 minut (15 lat historii dla każdego instrumentu plus newsy).
 Na koniec raport otworzy się sam w przeglądarce. Kopie zostają w folderze `raporty`.
 
 ## Analiza newsów przez AI (zalecane)
@@ -80,9 +80,9 @@ Możesz je dopisać w wierszu poleceń, np. `python skaner.py --horizon 5 --waga
 - `--no-social` – bez sygnałów nieoficjalnych (szybciej).
 - `--bez-auto-wag` – nie wyliczaj wag newsów z historii, tylko użyj ręcznych.
 - `--horizon 20` – horyzont w sesjach (5 = tydzień, 20 = miesiąc, 60 = kwartał). Dla krypto skaner sam przelicza go na dni.
-- `--waga-newsow 0.05` – jak mocno newsy przesuwają wynik: 0.05 = do ±5 pp (+2 pp tło), 0.10 = do ±10 pp.
+- `--waga-newsow 0.01` (domyślnie ±1 pp) – jak mocno newsy przesuwają wynik: 0.05 = do ±5 pp (+2 pp tło), 0.10 = do ±10 pp.
   Domyślnie jest ostrożnie, bo wpływu newsów nie da się jeszcze zmierzyć na historii (patrz niżej).
-- `--waga-fundamentow 0.03` – ile fundamenty i analitycy mogą przesunąć wynik akcji (0.03 = ±3 pp).
+- `--waga-fundamentow 0.01` (domyślnie ±1 pp) – ile fundamenty i analitycy mogą przesunąć wynik akcji (0.03 = ±3 pp).
 - `--no-fund` – bez danych fundamentalnych (szybciej).
 - `--years 8` – ile lat historii do nauki modelu.
 - `--no-news` – bez newsów (szybciej).

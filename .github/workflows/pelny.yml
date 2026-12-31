@@ -35,7 +35,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           URL_RAPORTU: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/pelny/
-        run: python skaner.py --no-open --out docs/pelny --watchlist watchlist_xtb_pelna.txt --no-social --zachowaj 20 --waluta-konta "${{ vars.WALUTA || 'PLN' }}"
+        run: python skaner.py --no-open --out docs/pelny --watchlist watchlist_xtb_pelna.txt --no-social --years 8 --zachowaj 20 --waluta-konta "${{ vars.WALUTA || 'PLN' }}"
 
       - name: Zapis raportu
         run: |
