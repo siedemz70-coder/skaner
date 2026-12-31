@@ -340,8 +340,42 @@ def _neutral(base, n):
     return None, dict(auc=float("nan"), base=base, top=float("nan"), brier=float("nan"), brier0=float("nan"),
                       n=n, shrink=0.0, kind="–", calib=None, ret_all=float("nan"), ret_top=float("nan"), folds=0)
 
+def _kalibruj(p, y, r, base):
+    """10 przedziałów wyniku modelu -> rzeczywista częstość (wygładzona i monotoniczna)."""
+    edges = np.unique(np.quantile(p, np.linspace(0.1, 0.9, 9)))
+    q = np.searchsorted(edges, p)
+    rows = []
+    for i in range(len(edges) + 1):
+        m = q == i
+        n = int(m.sum())
+        if n == 0:
+            continue
+        hits = float(y[m].sum())
+        rows.append(dict(raw=float(p[m].mean()), n=n, obs=hits / n,
+                         freq=(hits + base * 30) / (n + 30), ret=float(np.nanmedian(r[m]))))
+    for w, v in zip(rows, _pav([w["freq"] for w in rows], [w["n"] for w in rows])):
+        w["cal"] = v
+    return rows
+
+def _zaufanie(d, e, dates, H):
+    """Ile z odchyleń modelu od średniej naprawdę się sprawdzało (0..1).
+    d = prognoza - średnia, e = wynik - średnia; oba wyłącznie z danych niewidzianych. Notowania z tych samych tygodni
+    są od siebie zależne, więc niepewność liczymy na blokach długości 2 horyzontów, a nie na pojedynczych wierszach."""
+    dd = float((d * d).sum())
+    if dd <= 1e-12:
+        return 0.0, 0.0
+    beta = float((d * e).sum() / dd)
+    _, kod = np.unique(dates, return_inverse=True)
+    blok = kod // max(1, 2 * H)
+    g = np.bincount(blok, weights=d * (e - beta * d))
+    k = int((np.bincount(blok) > 0).sum())
+    if k < 5:
+        return 0.0, 0.0
+    t = beta / (math.sqrt(float((g * g).sum()) * k / (k - 1)) / dd + 1e-12)
+    return (float(np.clip(beta, 0, 1) * (1 - 1 / t ** 2)) if t > 1 else 0.0), float(t)
+
 def train_group(frames, feats, H, label):
-    """Test kroczący (walk-forward) na kilku okresach, wybór modelu, kalibracja prawdopodobieństw.
+    """Test kroczący: model, kalibracja i zaufanie oceniane tylko na okresach późniejszych niż te, z których powstały.
     Zwraca (model, statystyki z tabelą kalibracji)."""
     data = pd.concat(frames).dropna(subset=feats + ["y"]).sort_index()
     dates = data.index.unique().sort_values()
@@ -349,63 +383,68 @@ def train_group(frames, feats, H, label):
         print(f"[{label}] za mało historii do rzetelnej nauki – wyniki będą neutralne.")
         return _neutral(float(data.y.mean()) if len(data) else 0.5, len(data))
     embargo = pd.Timedelta(days=int(H * 1.6) + 2)  # odstęp, żeby etykiety treningu nie zachodziły na test
-    bounds = [dates[int(len(dates) * q)] for q in (0.6, 0.7, 0.8, 0.9)] + [dates[-1] + pd.Timedelta(days=1)]
+    K = 8
+    bounds = [dates[int(len(dates) * q)] for q in np.linspace(0.3, 1, K + 1)[:-1]] + [dates[-1] + pd.Timedelta(days=1)]
     try:
         import sklearn  # noqa: F401
-        kinds = ["logit", "gbm", "ensemble"]
+        kinds = ["logit", "gbm"]
     except ImportError:
         kinds = ["logit"]
     preds = {k: [] for k in kinds}
-    ys, rs = [], []
-    for i in range(4):
+    testy = []
+    for i in range(K):
         tr = data[data.index < bounds[i] - embargo]
         te = data[(data.index >= bounds[i]) & (data.index < bounds[i + 1])]
-        if len(tr) < 1000 or len(te) < 100:
+        if len(tr) < 1000 or len(te) < 50:
             continue
-        ys.append(te.y.values); rs.append(te.r.values)
+        testy.append((bounds[i], te.index.values, te.y.values, te.r.values, float(tr.y.mean())))
         for k in list(preds):
             try:
                 preds[k].append(_make(k, tr[feats].values, tr.y.values).predict(te[feats].values))
-            except Exception as e:
-                print(f"  ! model {k}: {type(e).__name__}")
+            except Exception as ex:
+                print(f"  ! model {k}: {type(ex).__name__}")
                 preds.pop(k)
-    if not ys or not preds:
+    if len(testy) < 4 or not preds:
         return _neutral(float(data.y.mean()), len(data))
-    y_oos, r_oos = np.concatenate(ys), np.concatenate(rs)
-    best = None
-    for k, ps in preds.items():
-        p = np.concatenate(ps)
-        a_k = auc(y_oos, p)
-        if best is None or a_k > best[1] + 0.002:   # prostszy model wygrywa przy remisie
-            best = (k, a_k, p)
-    kind, a, p_oos = best
-    base = float(y_oos.mean())
-    # kalibracja: 10 przedziałów wyniku modelu -> rzeczywista częstość (wygładzona i monotoniczna)
-    edges = np.unique(np.quantile(p_oos, np.linspace(0.1, 0.9, 9)))
-    q = np.searchsorted(edges, p_oos)
-    rows = []
-    for i in range(len(edges) + 1):
-        m = q == i
-        n = int(m.sum())
-        if n == 0:
+    if "gbm" in preds and "logit" in preds:
+        preds["ensemble"] = [(x + z) / 2 for x, z in zip(preds["logit"], preds["gbm"])]
+    # AUC liczone osobno w każdym okresie (łączenie okresów zawyża wynik), potem średnia
+    srednie = {k: float(np.nanmean([auc(t[2], p) for t, p in zip(testy, ps)])) for k, ps in preds.items()}
+    kind = "logit" if "logit" in srednie else next(iter(srednie))
+    for k in srednie:
+        if srednie[k] > srednie[kind] + 0.005:      # prostszy model wygrywa przy remisie
+            kind = k
+    ps = preds[kind]
+    D, E, T, B, Y, TOP, R = [], [], [], [], [], [], []
+    for i in range(2, len(testy)):                   # kalibracja tylko z wcześniejszych, już rozliczonych okresów
+        start, d_i, y_i, r_i, b_i = testy[i]
+        ok = [t[1] < np.datetime64(start - embargo) for t in testy[:i]]
+        pp = np.concatenate([p[m] for p, m in zip(ps[:i], ok)])
+        yy = np.concatenate([t[2][m] for t, m in zip(testy[:i], ok)])
+        rr = np.concatenate([t[3][m] for t, m in zip(testy[:i], ok)])
+        if len(pp) < 200:
             continue
-        hits = float(y_oos[m].sum())
-        rows.append(dict(raw=float(p_oos[m].mean()), n=n, obs=hits / n,
-                         freq=(hits + base * 30) / (n + 30), ret=float(np.nanmedian(r_oos[m]))))
-    mono = _pav([r["freq"] for r in rows], [r["n"] for r in rows])
-    for r, v in zip(rows, mono):
-        r["cal"] = v
-    shrink = float(np.clip((a - 0.5) / 0.04, 0, 1)) if not math.isnan(a) else 0.0
-    cal_oos = np.interp(p_oos, [r["raw"] for r in rows], [r["cal"] for r in rows])
-    hi = p_oos >= np.quantile(p_oos, 0.8)
-    stats = dict(auc=a, base=base, top=float(y_oos[hi].mean()), n=len(data), kind=kind, shrink=shrink,
-                 brier=float(np.mean((base + (cal_oos - base) * shrink - y_oos) ** 2)),
-                 brier0=float(np.mean((base - y_oos) ** 2)), calib=rows, folds=len(ys),
-                 ret_all=float(np.nanmean(r_oos)), ret_top=float(np.nanmean(r_oos[hi])),
-                 ret_med=float(np.nanmedian(r_oos)))
-    print(f"[{label}] model: {kind}; test kroczący ({len(ys)} okresy): AUC={a:.3f} (0,5 = losowo); "
-          f"najlepsze 20% sygnałów: zysk po kosztach w {stats['top']:.1%} przypadków vs bazowo {base:.1%}, "
-          f"średnio {stats['ret_top']:+.1%} vs {stats['ret_all']:+.1%}; zaufanie {shrink:.0%}")
+        kal = _kalibruj(pp, yy, rr, b_i)
+        c = np.interp(ps[i], [w["raw"] for w in kal], [w["cal"] for w in kal])
+        sr = float((np.array([w["cal"] for w in kal]) * [w["n"] for w in kal]).sum() / sum(w["n"] for w in kal))
+        D.append(c - sr); E.append(y_i - b_i); T.append(d_i); B.append(np.full(len(y_i), b_i)); Y.append(y_i)
+        TOP.append(ps[i] >= np.quantile(ps[i], 0.8)); R.append(r_i)
+    base = float(data.y.mean())
+    p_all, y_all, r_all = np.concatenate(ps), np.concatenate([t[2] for t in testy]), np.concatenate([t[3] for t in testy])
+    rows = _kalibruj(p_all, y_all, r_all, base)
+    if not D:
+        return _neutral(base, len(data))
+    D, E, T, B, Y, TOP, R = map(np.concatenate, (D, E, T, B, Y, TOP, R))
+    shrink, t_stat = _zaufanie(D, E, T, H)
+    srodek = float(sum(w["cal"] * w["n"] for w in rows) / sum(w["n"] for w in rows))
+    stats = dict(auc=srednie[kind], base=base, top=float(Y[TOP].mean()), n=len(data), kind=kind, shrink=shrink, t=t_stat,
+                 brier=float(np.mean((B + D * shrink - Y) ** 2)), brier0=float(np.mean((B - Y) ** 2)), srodek=srodek,
+                 calib=rows, folds=len(testy), ret_all=float(np.nanmean(R)), ret_top=float(np.nanmean(R[TOP])),
+                 ret_med=float(np.nanmedian(r_all)), base_test=float(Y.mean()),
+                 bloki=max(5, len(np.unique(data.index)) // max(1, H)))
+    print(f"[{label}] model: {kind}; test kroczący ({len(testy)} okresów): AUC={stats['auc']:.3f} (0,5 = losowo); "
+          f"najlepsze 20% sygnałów: zysk po kosztach w {stats['top']:.1%} przypadków vs średnio {stats['base_test']:.1%}, "
+          f"średnio {stats['ret_top']:+.1%} vs {stats['ret_all']:+.1%}; zaufanie {shrink:.0%} (t={t_stat:.1f})")
     return _make(kind, data[feats].values, data.y.values), stats
 
 def predict_one(model, st, x):
@@ -417,9 +456,8 @@ def predict_one(model, st, x):
     rows = st["calib"]
     xs = [r["raw"] for r in rows]
     p_cal = float(np.interp(p_raw, xs, [r["cal"] for r in rows]))
-    p = base + (p_cal - base) * st["shrink"]
-    n_bin = rows[int(np.argmin([abs(r["raw"] - p_raw) for r in rows]))]["n"]
-    lo, hi = _wilson(p, n_bin)
+    p = float(np.clip(base + (p_cal - st["srodek"]) * st["shrink"], 0.02, 0.98))
+    lo, hi = _wilson(p, st["bloki"])     # niezależnych okresów jest tyle, ile horyzontów w historii, a nie tyle, ile wierszy
     er = float(np.interp(p_raw, xs, [r["ret"] for r in rows]))
     er = st["ret_med"] + (er - st["ret_med"]) * st["shrink"]
     return p_raw, p, lo, hi, er
