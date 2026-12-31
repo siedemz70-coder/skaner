@@ -76,6 +76,8 @@ GROUP_TITLES = [("akcje", "Akcje i ETF-y"), ("surowce", "Metale i surowce"), ("i
 def group_of(market):
     return GROUP.get(market, "akcje")
 
+H2 = 120   # drugi horyzont: ok. pół roku
+
 def horizon_for(group, H):
     """Krypto handluje 7 dni w tygodniu, reszta ~5 – przeliczamy sesje na wiersze danych."""
     return round(H * 7 / 5) if group == "krypto" else H
@@ -142,6 +144,9 @@ def _one(yf, t, years):
             df = df[["Open", "High", "Low", "Close", "Volume"]]
             df = _uzupelnij_zamkniecie(yf, t, df)
             df = df.dropna(subset=["Close"])
+            df["Open"] = df["Open"].fillna(df["Close"])     # Yahoo czasem gubi maksimum/minimum sesji (np. GPW)
+            df["High"] = df["High"].fillna(df[["Open", "Close"]].max(axis=1))
+            df["Low"] = df["Low"].fillna(df[["Open", "Close"]].min(axis=1))
             df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
             return df[~df.index.duplicated(keep="last")]
         except Exception as e:
@@ -873,6 +878,8 @@ def add_cross_sectional(F, syms):
     for s in syms:
         F[s] = big.xs(s, level="sym")
 
+MIN_DNI = 120   # oceny z tego samego dnia są od siebie zależne, dlatego liczą się dni, a nie wiersze
+
 def live_check(log_path, closes, horizons, min_n=300):
     """Sprawdza, jak trafiały prognozy skanera NA ŻYWO (te z raportów, po upływie horyzontu).
     Zwraca (opis do raportu, funkcja korekty p). Korekta działa dopiero, gdy rozliczonych ocen jest >= min_n:
@@ -884,7 +891,7 @@ def live_check(log_path, closes, horizons, min_n=300):
         lg = pd.read_csv(log_path, sep=";", encoding="utf-8-sig").drop_duplicates(["data", "symbol"], keep="last")
     except Exception:
         return "Kontrola na żywo: nie udało się odczytać historii.", ident
-    pts = []
+    pts, dni_l = [], []
     for _, r in lg.iterrows():
         c = closes.get(r.symbol)
         if c is None or pd.isna(r.p_wzrostu):
@@ -893,12 +900,13 @@ def live_check(log_path, closes, horizons, min_n=300):
         j = i + horizons.get(r.symbol, 20)
         if i >= len(c) or j >= len(c):
             continue
-        pts.append((float(r.p_wzrostu), float(c.iloc[j] > c.iloc[i])))
+        pts.append((float(r.p_wzrostu), float(c.iloc[j] > c.iloc[i]))); dni_l.append(r.data)
     n = len(pts)
+    dni = len(set(dni_l))
     oldest = str(lg.data.min()) if len(lg) else "?"
     if n < 30:
         return (f"Kontrola na żywo: prognozy z raportów rozliczają się po ok. miesiącu – na razie rozliczonych {n} "
-                f"(historia od {oldest}). Gdy będzie ich min. {min_n}, skaner sam poprawi swoje procenty."), ident
+                f"(historia od {oldest}). Po {MIN_DNI} różnych dniach prognoz skaner sam poprawi swoje procenty."), ident
     a = np.array(pts)
     edges = [0, 0.45, 0.5, 0.55, 0.6, 1.01]
     opis = []
@@ -910,8 +918,8 @@ def live_check(log_path, closes, horizons, min_n=300):
             rows.append((float(a[m, 0].mean()), float(a[m, 1].mean()), k))
             opis.append(f"{lo_:.0%}–{min(hi_, 1):.0%}: obiecane śr. {a[m, 0].mean():.0%}, wyszło {a[m, 1].mean():.0%} (n={k})")
     txt = f"Kontrola na żywo ({n} rozliczonych prognoz): " + "; ".join(opis) + "."
-    if n < min_n:
-        return txt + f" Korekta włączy się przy {min_n} rozliczonych.", ident
+    if n < min_n or dni < MIN_DNI:
+        return txt + f" Korekta włączy się po {MIN_DNI} różnych dniach prognoz (jest {dni}).", ident
     xs = [r[0] for r in rows]
     ys = _pav([(r[1] * r[2] + r[0] * 50) / (r[2] + 50) for r in rows], [r[2] for r in rows])
     return txt + " Procenty w tym raporcie są już poprawione o te wyniki.", \
@@ -926,7 +934,7 @@ def auto_weights(log_path, closes, horizons, min_n=400):
         lg = lg.drop_duplicates(["data", "symbol"], keep="last")
     except Exception:
         return None, 0
-    rows = []
+    rows, dni = [], set()
     for _, r in lg.iterrows():
         c = closes.get(r.symbol)
         if c is None:
@@ -936,10 +944,10 @@ def auto_weights(log_path, closes, horizons, min_n=400):
         if i >= len(c) or j >= len(c):
             continue
         pt = min(max(float(r.p_techniczne), 0.01), 0.99)
-        soc = r.get("spolecznosc", 0)
+        soc = r.get("spolecznosc", 0); dni.add(r.data)
         rows.append([math.log(pt / (1 - pt)), r.newsy, r.get("fundamenty", 0) or 0, r.tlo,
                      0.0 if pd.isna(soc) else soc, float(c.iloc[j] > c.iloc[i])])
-    if len(rows) < min_n:
+    if len(rows) < min_n or len(dni) < MIN_DNI:
         return None, len(rows)
     a = np.array(rows, dtype=float)
     m = Logit().fit(a[:, :5], a[:, 5], l2=1.0, iters=800)
@@ -1079,6 +1087,20 @@ def run(args):
         frames = [F[s] for s in F if meta[s]["g"] == g]
         if frames:
             models[g] = train_group(frames, feats, horizon_for(g, H), g.upper())
+    # drugi horyzont (ok. pół roku) – tylko akcje/ETF-y i indeksy
+    modele2 = {}
+    for g in ("akcje", "indeksy") if len(F) <= 400 else ():   # przy pełnym skanie zabrakłoby pamięci
+        fr2 = []
+        for s in F:
+            mt = meta[s]
+            if mt["g"] != g:
+                continue
+            koszt2 = cost_pct(g, mt["cur"] is not None and mt["cur"] != acct and g == "akcje", H2) * args.koszty / 100
+            r2 = (mt["conv"].shift(-H2) / mt["conv"] - 1).clip(-0.9, 3) - koszt2
+            f2 = F[s].copy(); f2["r"] = r2; f2["y"] = np.where(r2.isna(), np.nan, (r2 > 0).astype(float))
+            fr2.append(f2)
+        if fr2:
+            modele2[g] = train_group(fr2, feats, H2, g.upper() + " PÓŁ ROKU")
 
     # wagi newsów/fundamentów: z historii skanera (jeśli wystarczy danych), inaczej ostrożne domyślne
     os.makedirs(args.out, exist_ok=True)
@@ -1094,7 +1116,7 @@ def run(args):
     else:
         wagi_info = (f"Wagi domyślne (newsy ±{W*100:.0f} pp, fundamenty ±{WF*100:.0f} pp, tło ±{WB*100:.0f} pp, "
                      f"nastroje inwestorów ±{WS*100:.0f} pp). "
-                     f"Historia: {n_matured} rozliczonych ocen – od ok. 400 skaner sam wyliczy, ile newsy naprawdę ważą.")
+                     f"Historia: {n_matured} rozliczonych ocen – po {MIN_DNI} różnych dniach skaner sam wyliczy, ile newsy naprawdę ważą.")
     wagi_info += " " + live_txt
     print(wagi_info)
 
@@ -1130,6 +1152,7 @@ def run(args):
             print(f"  ! {s}: brak wskaźników ({', '.join(miss)}) – pomijam")
             continue
         p_raw, p_tech, lo, hi, er = predict_one(model, st, row[feats].values.astype(float))
+        p_pol = predict_one(*modele2[g], row[feats].values.astype(float))[1] if g in modele2 else float("nan")
         y, mkt = mapping[s]
         if s.upper() in OTHER:
             q = OTHER[s.upper()][2]; name = q
@@ -1140,7 +1163,7 @@ def run(args):
         else:
             name = y if args.no_names else company_name(y)
             lang = "pl" if mkt == "PL" else "en"
-            q = f'"{name}"' if name != y else y.split(".")[0] + (" akcje" if lang == "pl" else " stock")
+            q = (f'"{name}" {y} stock' if mkt == "US" else f'"{name}"') if name != y else y.split(".")[0] + (" akcje" if lang == "pl" else " stock")
         fund = fundamentals(y) if g == "akcje" and not args.no_fund else {}
         fs, ftxt = fund_score(fund), fund_text(fund)
         # ostrzeżenia
@@ -1181,7 +1204,7 @@ def run(args):
         news_log.append(dict(data=today.date().isoformat(), symbol=s, kurs=last, newsy=round(ns, 3),
                              fundamenty=round(fs, 3), tlo=round(ms, 3), spolecznosc=round(soc, 3), metoda=how,
                              p_techniczne=round(p_tech, 3), p_wzrostu=round(p_przed, 3)))
-        out.append(dict(grupa=g, symbol=s, nazwa=name, kurs=round(last, 6 if last < 1 else 2),
+        out.append(dict(p_pol_roku=round(p_pol, 3), grupa=g, symbol=s, nazwa=name, kurs=round(last, 6 if last < 1 else 2),
                         data=df.index[-1].strftime("%Y-%m-%d"), p_wzrostu=round(p, 3),
                         p_min=round(lo, 3), p_max=round(hi, 3), p_techniczne=round(p_tech, 3),
                         newsy=round(ns, 2), rsi=round((row.rsi + 0.5) * 100, 1), mom_3m=round(row.mom_60 * 100, 1),
@@ -1249,6 +1272,7 @@ def write_html(path, res, models, H, ctx):
                     + td("", f"<b>{e(r.symbol)}</b><br><small>{e(str(r.nazwa))} · {r.data}</small>", "name")
                     + td("Szansa zysku", f"<span style='color:{color(r.p_wzrostu)};font-weight:700;font-size:17px'>"
                          f"{r.p_wzrostu:.0%}</span><br><small>{r.p_min:.0%}–{r.p_max:.0%}</small>", "prob")
+                    + td("Szansa zysku za pół roku", "–" if pd.isna(r.p_pol_roku) else f"<b>{r.p_pol_roku:.0%}</b>")
                     + td("Sama technika", f"{r.p_techniczne:.0%}", "opt") + td("Newsy", f"{r.newsy:+.2f}")
                     + td("RSI", r.rsi, "opt") + td("3 mies.", f"{r.mom_3m:+.1f}%")
                     + td("Nad SMA200", "tak" if r.nad_sma200 else "nie", "opt") + td("Od szczytu 52t", f"{r.od_szczytu:.1f}%", "opt")
@@ -1271,11 +1295,11 @@ def write_html(path, res, models, H, ctx):
         sections.append(f"""<h2 id="{g}">{title}</h2>
 <details class="box"><summary><b>Jak bardzo ufać liczbom</b> (AUC {fmt(st['auc'], '.3f')}, zaufanie {st['shrink']:.0%})</summary> – test kroczący na {st.get('folds', 0)} okresach, których model nie widział:
 AUC = {fmt(st['auc'], '.3f')} (0,5 = rzut monetą). Najlepsze 20% sygnałów dało zysk po kosztach w {fmt(st['top'], '.0%')} przypadków
-w ciągu {h} {unit}, przy bazowych {fmt(st['base'], '.0%')}; średnio {fmt(st['ret_top'], '+.1%')} vs {fmt(st['ret_all'], '+.1%')} dla wszystkich.
+w ciągu {h} {unit}, przy średniej {fmt(st.get('base_test', st['base']), '.0%')} dla wszystkich; średnio {fmt(st['ret_top'], '+.1%')} vs {fmt(st['ret_all'], '+.1%')} dla wszystkich.
 Brier: model {fmt(st['brier'], '.4f')} vs stała {fmt(st['brier0'], '.4f')} (niżej = lepiej). Wybrany model: {st['kind']}.
-Zaufanie do modelu: <b>{st['shrink']:.0%}</b> – przy 0% wyniki są równe poziomowi bazowemu.
+Zaufanie do modelu: <b>{st['shrink']:.0%}</b> – tyle z różnic między instrumentami potwierdziło się na późniejszych danych. Przy 0% model nie umie odróżnić lepszych od gorszych i wszystkie dostają tę samą, średnią szansę.
 {('<br>Kalibracja (prawdopodobieństwa poprawiane tak, by zgadzały się z historią):' + ctab) if ctab else ''}</details>
-<table class="main"><tr class="hdr"><th>Instrument</th><th>P(zysk po kosztach za {h} {unit}, w {ctx['acct']})<br><small>90% przedział</small></th><th>sama AT</th><th>Newsy</th><th>RSI</th>
+<table class="main"><tr class="hdr"><th>Instrument</th><th>P(zysk po kosztach za {h} {unit}, w {ctx['acct']})<br><small>90% przedział</small></th><th>Za pół roku</th><th>sama AT</th><th>Newsy</th><th>RSI</th>
 <th>3 mies.</th><th>Nad SMA200</th><th>Od szczytu 52t</th><th>Zmienność dzienna</th><th>Oczek. zwrot (mediana)</th>
 <th>Kurs / stop / cel</th><th>Wyniki, analiza newsów, fundamenty</th></tr>
 {trs}</table>""")
@@ -1337,20 +1361,20 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Skaner XTB: akcje, ETF-y, surowce, indeksy, waluty, krypto – szansa zysku po kosztach")
     ap.add_argument("--watchlist", default=os.path.join(HERE, "watchlist.txt"))
     ap.add_argument("--horizon", type=int, default=20, help="horyzont w sesjach giełdowych (20 ≈ miesiąc)")
-    ap.add_argument("--years", type=int, default=8, help="ile lat historii do nauki")
+    ap.add_argument("--years", type=int, default=15, help="ile lat historii do nauki")
     ap.add_argument("--out", default=os.path.join(HERE, "raporty"))
     ap.add_argument("--no-news", action="store_true", help="bez newsów (szybciej)")
     ap.add_argument("--no-names", action="store_true", help="nie pobieraj nazw spółek")
-    ap.add_argument("--waga-newsow", type=float, default=0.05,
-                    help="ile newsy mogą przesunąć wynik: 0.05 = ±5 pp (+2 pp tło); 0.10 = ±10 pp (+4 pp)")
-    ap.add_argument("--waga-fundamentow", type=float, default=0.03,
-                    help="ile dane fundamentalne i analitycy mogą przesunąć wynik akcji: 0.03 = ±3 pp")
+    ap.add_argument("--waga-newsow", type=float, default=0.01,
+                    help="ile newsy mogą przesunąć wynik: 0.01 = ±1 pp; mało, bo skuteczność newsów nie jest jeszcze sprawdzona")
+    ap.add_argument("--waga-fundamentow", type=float, default=0.01,
+                    help="ile dane fundamentalne i analitycy mogą przesunąć wynik akcji: 0.01 = ±1 pp")
     ap.add_argument("--no-fund", action="store_true", help="bez danych fundamentalnych (szybciej)")
     ap.add_argument("--waluta-konta", default="PLN", help="waluta Twojego konta w XTB: PLN, EUR, USD… (zwroty liczone w niej)")
     ap.add_argument("--koszty", type=float, default=1.0, help="mnożnik kosztów XTB (1 = typowe, 0 = bez kosztów)")
     ap.add_argument("--bez-auto-wag", action="store_true", help="nie wyliczaj wag newsów z historii, użyj ręcznych")
-    ap.add_argument("--waga-spolecznosci", type=float, default=0.02,
-                    help="ile nastroje inwestorów (StockTwits, Reddit, pozycjonowanie krypto) mogą przesunąć wynik: 0.02 = ±2 pp")
+    ap.add_argument("--waga-spolecznosci", type=float, default=0.0,
+                    help="ile nastroje inwestorów (StockTwits, Reddit, pozycjonowanie krypto) mogą przesunąć wynik: 0 = tylko informacja w raporcie")
     ap.add_argument("--no-social", action="store_true", help="bez sygnałów nieoficjalnych (szybciej)")
     ap.add_argument("--ntfy", default=os.environ.get("NTFY_TOPIC", ""),
                     help="nazwa kanału w aplikacji ntfy – wtedy najlepsze okazje przychodzą jako powiadomienie na telefon")

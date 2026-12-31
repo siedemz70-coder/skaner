@@ -8,14 +8,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        h: [20, 120]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", cache: pip}
       - run: pip install -r requirements.txt
-      - run: python -u porownanie.py ${{ matrix.h }}
+      - run: python -u skaner.py --no-open --out proba 2>&1 | grep -vE 'Deprecation|warnings.warn'
+      - run: |
+          python - <<'P'
+          import glob, pandas as pd
+          f = glob.glob('proba/ranking_*.csv')[0]; d = pd.read_csv(f, sep=None, engine='python', encoding='utf-8-sig')
+          print(d[['symbol','grupa','p_wzrostu','p_min','p_max','p_pol_roku','p_techniczne']].to_string())
+          P
